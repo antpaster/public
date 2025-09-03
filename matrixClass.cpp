@@ -209,7 +209,7 @@ void conv2d_avx(const Matrix& input, const Matrix& kernel, Matrix& output) {
 }
 
 // ---------------- AVX + Multithread (C++17 std::execution) ----------------
-void conv2d_avx_mt(const Matrix& input, const Matrix& kernel, Matrix& output) {
+void conv2d_avx_exec(const Matrix& input, const Matrix& kernel, Matrix& output) {
     int inputRows = input.getRows();
     int inputCols = input.getCols();
     int kernelRows = kernel.getRows();
@@ -317,6 +317,10 @@ void benchmark_conv2d() {
 
     benchmark("AVX + OpenMP (multi-thread)", [&]() {
         conv2d_avx_omp(input, kernel, output);
+    });
+
+    benchmark("AVX + std::execution::par (multi-thread)", [&]() {
+        conv2d_avx_exec(input, kernel, output);
     });
 }
 

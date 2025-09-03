@@ -9,6 +9,7 @@
 #include <numeric>
 #include <execution>
 #include <immintrin.h> // For AVX intrinsics
+#include <omp.h>
 
 class Matrix {
 public:
@@ -111,8 +112,42 @@ inline float dot_product_avx(const float* a, const float* b, int n) {
     return sum;
 }
 
-// Simple 2D convolution function
-void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
+// ---------------- Benchmark Helper ----------------
+template <typename Func>
+void benchmark(const std::string& name, Func f) {
+    auto start = std::chrono::high_resolution_clock::now();
+    f();
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> elapsed = end - start;
+    std::cout << name << " took " << elapsed.count() << " seconds\n";
+}
+
+// ---------------- Baseline (no AVX, single-thread) ----------------
+void conv2d_baseline(const Matrix& input, const Matrix& kernel, Matrix& output) {
+    int inputRows = input.getRows();
+    int inputCols = input.getCols();
+    int kernelRows = kernel.getRows();
+    int kernelCols = kernel.getCols();
+    int outputRows = inputRows - kernelRows + 1;
+    int outputCols = inputCols - kernelCols + 1;
+
+    output = Matrix(outputRows, outputCols, Matrix::Uninitialized{});
+
+    for (int i = 0; i < outputRows; ++i) {
+        for (int j = 0; j < outputCols; ++j) {
+            float sum = 0.0f;
+            for (int kr = 0; kr < kernelRows; ++kr) {
+                for (int kc = 0; kc < kernelCols; ++kc) {
+                    sum += input(i + kr, j + kc) * kernel(kr, kc);
+                }
+            }
+            output(i, j) = sum;
+        }
+    }
+}
+
+// ---------------- AVX single-thread ----------------
+void conv2d_avx(const Matrix& input, const Matrix& kernel, Matrix& output) {
     int inputRows = input.getRows();
     int inputCols = input.getCols();
     int kernelRows = kernel.getRows();
@@ -173,6 +208,64 @@ void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
     }
 }
 
+// ---------------- AVX + Multithread (C++17 std::execution) ----------------
+void conv2d_avx_mt(const Matrix& input, const Matrix& kernel, Matrix& output) {
+    int inputRows = input.getRows();
+    int inputCols = input.getCols();
+    int kernelRows = kernel.getRows();
+    int kernelCols = kernel.getCols();
+
+    int outputRows = inputRows - kernelRows + 1;
+    int outputCols = inputCols - kernelCols + 1;
+
+    output = Matrix(outputRows, outputCols, Matrix::Uninitialized{});
+
+    // Parallelize over output rows
+    std::for_each(std::execution::par, 
+                  output.getData(), output.getData() + outputRows * outputCols,
+                  [&](float& outVal) {
+        // Compute (i, j) index from pointer
+        int idx = &outVal - output.getData();
+        int i = idx / outputCols;
+        int j = idx % outputCols;
+
+        float sum = 0.0f;
+        for (int kr = 0; kr < kernelRows; ++kr) {
+            const float* inRow = input.getData() + (i + kr) * inputCols + j;
+            const float* kRow  = kernel.getData() + kr * kernelCols;
+            sum += dot_product_avx(inRow, kRow, kernelCols);
+        }
+        outVal = sum;
+    });
+}
+
+// ---------------- AVX + Multithread (OpenMP) ----------------
+void conv2d_avx_omp(const Matrix& input, const Matrix& kernel, Matrix& output) {
+    int inputRows = input.getRows();
+    int inputCols = input.getCols();
+    int kernelRows = kernel.getRows();
+    int kernelCols = kernel.getCols();
+
+    int outputRows = inputRows - kernelRows + 1;
+    int outputCols = inputCols - kernelCols + 1;
+
+    output = Matrix(outputRows, outputCols, Matrix::Uninitialized{});
+
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < outputRows; ++i) {
+        for (int j = 0; j < outputCols; ++j) {
+            float sum = 0.0f;
+            for (int kr = 0; kr < kernelRows; ++kr) {
+                const float* inRow = input.getData() + (i + kr) * inputCols + j;
+                const float* kRow  = kernel.getData() + kr * kernelCols;
+                sum += dot_product_avx(inRow, kRow, kernelCols);
+            }
+            output(i, j) = sum;
+        }
+    }
+}
+
+// ---------------- std::vector version (for comparison) ----------------
 void conv2d_vec(const std::vector<std::vector<float>>& input,
                 const std::vector<std::vector<float>>& kernel,
                 std::vector<std::vector<float>>& output) {
@@ -195,6 +288,36 @@ void conv2d_vec(const std::vector<std::vector<float>>& input,
             output[i][j] = sum;
         }
     }
+}
+
+// ---------------- Main Benchmark Runner ----------------
+void benchmark_conv2d() {
+    int rows = 1024, cols = 1024;
+    int ksize = 5;
+
+    // Random initialization
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<float> dis(0.0f, 1.0f);
+
+    Matrix input(rows, cols);
+    Matrix kernel(ksize, ksize);
+    Matrix output(1, 1);
+
+    for (int i = 0; i < rows * cols; ++i) input.getData()[i] = dis(gen);
+    for (int i = 0; i < ksize * ksize; ++i) kernel.getData()[i] = dis(gen);
+
+    // Run benchmarks
+    benchmark("Baseline (no SIMD, single-thread)", [&]() {
+        conv2d_baseline(input, kernel, output);
+    });
+
+    benchmark("AVX (single-thread)", [&]() {
+        conv2d_avx(input, kernel, output);
+    });
+
+    benchmark("AVX + OpenMP (multi-thread)", [&]() {
+        conv2d_avx_omp(input, kernel, output);
+    });
 }
 
 int main() {
@@ -246,7 +369,7 @@ int main() {
     Matrix output(1, 1); // Placeholder, will be resized in conv2d
 
     auto start = std::chrono::high_resolution_clock::now();
-    conv2d(input, kernel, output);
+    conv2d_avx(input, kernel, output);
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = end - start;
     std::cout << "Time taken for convolution (Matrix class): " << elapsed.count() << " seconds." << std::endl;
@@ -260,6 +383,8 @@ int main() {
     end = std::chrono::high_resolution_clock::now();
     elapsed = end - start;
     std::cout << "Time taken for convolution (std::vector): " << elapsed.count() << " seconds." << std::endl;
+
+    benchmark_conv2d();
 
     return 0;
 }

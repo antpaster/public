@@ -5,6 +5,10 @@
 #include <random>
 #include <vector>
 #include <chrono>
+#include <omp.h>
+#include <numeric>
+#include <execution>
+#include <immintrin.h> // For AVX intrinsics
 
 class Matrix {
 public:
@@ -92,6 +96,21 @@ void benchmarkSum(InputIt first, int rows, int cols) {
             << elapsed.count() << " seconds." << std::endl;
 }
 
+inline float dot_product_avx(const float* a, const float* b, int n) {
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        acc = _mm256_fmadd_ps(va, vb, acc);
+    }
+    float tmp[8];
+    _mm256_storeu_ps(tmp, acc);
+    float sum = tmp[0]+tmp[1]+tmp[2]+tmp[3]+tmp[4]+tmp[5]+tmp[6]+tmp[7];
+    for (; i < n; ++i) sum += a[i]*b[i];
+    return sum;
+}
+
 // Simple 2D convolution function
 void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
     int inputRows = input.getRows();
@@ -103,6 +122,8 @@ void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
     int outputRows = inputRows - kernelRows + 1;
     int outputCols = inputCols - kernelCols + 1;
 
+    assert(outputRows > 0 && outputCols > 0);
+
     // // Initialize output matrix with zeros
     // Matrix blank(outputRows, outputCols, 0.0f);
     // output = std::move(blank);
@@ -112,10 +133,6 @@ void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
 
     // Avoid zero initialization
     output = Matrix(outputRows, outputCols, Matrix::Uninitialized{});
-
-    const float* inData = input.getData();
-    const float* kData  = kernel.getData();
-    float* outData      = output.getData();
 
     // Perform convolution
     // for (int i = 0; i < outputRows; ++i) {
@@ -130,18 +147,28 @@ void conv2d(const Matrix& input, const Matrix& kernel, Matrix& output) {
     //     }
     // }
 
+    # pragma omp parallel for
     for (int i = 0; i < outputRows; ++i) {
         for (int j = 0; j < outputCols; ++j) {
             float sum = 0.0f;
-            int inBase = i * inputCols + j; // starting offset in input
+
+            #pragma omp simd reduction(+:sum)
             for (int kr = 0; kr < kernelRows; ++kr) {
-                int rowOffset = inBase + kr * inputCols;
-                int kOffset   = kr * kernelCols;
-                for (int kc = 0; kc < kernelCols; ++kc) {
-                    sum += inData[rowOffset + kc] * kData[kOffset + kc];
-                }
+                // Starting addresses for this row
+                const float* inRow = input.getData() + (i + kr) * inputCols + j;
+                const float* kRow  = kernel.getData() + kr * kernelCols;
+                
+                // Debug checks (only in debug mode)
+                assert(inRow >= input.getData());
+                assert(inRow + kernelCols <= input.getData() + inputRows * inputCols);
+                assert(kRow  >= kernel.getData());
+                assert(kRow  + kernelCols <= kernel.getData() + kernelRows * kernelCols);
+
+                // Safe call to AVX dot product
+                sum += dot_product_avx(inRow, kRow, kernelCols);
             }
-            outData[i * outputCols + j] = sum;
+
+            output(i, j) = sum;
         }
     }
 }
